@@ -1,0 +1,200 @@
+// OrderPilot — WhatsApp order-to-cash for wholesalers, distributors and retailers.
+// SQLite for local dev. For production (Neon Postgres) change provider to "postgresql".
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Organization {
+  id              String   @id @default(cuid())
+  name            String
+  gstin           String?
+  state           String   @default("Maharashtra") // place of business, decides CGST+SGST vs IGST
+  address         String?
+  phone           String?
+  waPhoneNumberId String?  @unique // WhatsApp Cloud API phone_number_id that routes inbound messages here
+  invoicePrefix   String   @default("INV")
+  nextInvoiceNo   Int      @default(1)
+  nextOrderNo     Int      @default(1)
+  autoDraft       Boolean  @default(true) // create a draft order when every line of a message matched the catalog
+  autoReply       Boolean  @default(true) // acknowledge orders / status changes on WhatsApp
+  ownerPhones     String   @default("") // comma-separated numbers whose WhatsApp messages go to the AI business assistant, not the order inbox
+  upiId           String? // printed as a QR on invoices and included in payment messages
+
+  // --- Subscription ---
+  plan               String    @default("growth") // starter | growth | pro
+  billingInterval    String    @default("monthly") // monthly | yearly
+  subscriptionStatus String    @default("trialing") // trialing | active | pending | halted | cancelled
+  subscriptionId     String?   @unique // Razorpay subscription id (sub_...) or mock_...
+  currentPeriodEnd   DateTime? // trial end or end of the paid period
+  aiUsagePeriod      String    @default("") // "2026-12" — resets the counter below each month
+  aiQuestionsUsed    Int       @default(0)
+
+  isDemo             Boolean   @default(false) // self-serve demo workspace, removed after a few days
+  demoClaimedAt      DateTime? // null = pre-built spare waiting in the demo pool
+  createdAt       DateTime @default(now())
+
+  users     User[]
+  customers Customer[]
+  products  Product[]
+  messages  Message[]
+  orders    Order[]
+  invoices  Invoice[]
+  payments  Payment[]
+}
+
+model User {
+  id           String       @id @default(cuid())
+  orgId        String
+  org          Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  name         String
+  email        String       @unique
+  passwordHash String
+  role         String       @default("ADMIN") // ADMIN | STAFF
+  createdAt    DateTime     @default(now())
+}
+
+model Customer {
+  id          String       @id @default(cuid())
+  orgId       String
+  org         Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  name        String
+  phone       String // E.164 digits without "+", as WhatsApp sends it (e.g. 919812345678)
+  gstin       String?
+  state       String?
+  address     String?
+  creditDays  Int          @default(15)
+  creditLimit Float        @default(0) // 0 = no limit
+  createdAt   DateTime     @default(now())
+
+  messages Message[]
+  orders   Order[]
+  invoices Invoice[]
+
+  @@unique([orgId, phone])
+}
+
+model Product {
+  id         String       @id @default(cuid())
+  orgId      String
+  org        Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  sku        String
+  name       String
+  aliases    String       @default("") // comma-separated names customers use ("parle g, parleg, glucose biscuit")
+  unit       String       @default("pcs")
+  price      Float
+  gstRate    Float        @default(18)
+  hsn        String?
+  stock      Float        @default(0)
+  lowStockAt Float        @default(10)
+  active     Boolean      @default(true)
+  createdAt  DateTime     @default(now())
+
+  orderItems OrderItem[]
+
+  @@unique([orgId, sku])
+}
+
+model Message {
+  id          String       @id @default(cuid())
+  orgId       String
+  org         Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  customerId  String?
+  customer    Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  direction   String       @default("in") // in | out
+  fromPhone   String
+  fromName    String?
+  body        String
+  waMessageId String?      @unique
+  status      String       @default("new") // new | parsed | converted | ignored | sent | failed
+  parsed      String? // JSON ParseResult
+  orderId     String?
+  createdAt   DateTime     @default(now())
+
+  @@index([orgId, createdAt])
+}
+
+model Order {
+  id              String       @id @default(cuid())
+  orgId           String
+  org             Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  number          String
+  customerId      String
+  customer        Customer     @relation(fields: [customerId], references: [id])
+  status          String       @default("draft") // draft | confirmed | packed | dispatched | delivered | cancelled
+  channel         String       @default("whatsapp") // whatsapp | phone | counter | website
+  notes           String?
+  sourceMessageId String?
+  subtotal        Float        @default(0)
+  taxTotal        Float        @default(0)
+  total           Float        @default(0)
+  stockDeducted   Boolean      @default(false)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  items   OrderItem[]
+  invoice Invoice?
+
+  @@unique([orgId, number])
+  @@index([orgId, status])
+}
+
+model OrderItem {
+  id          String   @id @default(cuid())
+  orderId     String
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  description String
+  qty         Float
+  unit        String
+  rate        Float
+  gstRate     Float
+  amount      Float // taxable value = qty × rate
+}
+
+model Invoice {
+  id            String       @id @default(cuid())
+  orgId         String
+  org           Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  orderId       String       @unique
+  order         Order        @relation(fields: [orderId], references: [id])
+  customerId    String
+  customer      Customer     @relation(fields: [customerId], references: [id])
+  number        String? // assigned when issued
+  status        String       @default("draft") // draft | issued | partially_paid | paid | cancelled
+  issuedAt      DateTime?
+  dueDate       DateTime?
+  placeOfSupply String?
+  interState    Boolean      @default(false)
+  lines         String // JSON snapshot of InvoiceLine[] so issued invoices never change
+  subtotal      Float
+  cgst          Float        @default(0)
+  sgst          Float        @default(0)
+  igst          Float        @default(0)
+  roundOff      Float        @default(0)
+  total         Float
+  amountPaid    Float        @default(0)
+  createdAt     DateTime     @default(now())
+
+  payments Payment[]
+
+  @@index([orgId, status])
+}
+
+model Payment {
+  id        String       @id @default(cuid())
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  invoiceId String
+  invoice   Invoice      @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  amount    Float
+  mode      String       @default("upi") // cash | upi | bank | cheque
+  reference String?
+  paidAt    DateTime     @default(now())
+}
